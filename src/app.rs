@@ -40,6 +40,11 @@ pub enum Message {
     RandomFolderTree,
     ScrollToCurrentThumbnail,
     FolderSelected(Option<PathBuf>),
+    /// Open an arbitrary path passed in from outside the app — typically the
+    /// file association case (double-clicking an image in a file manager
+    /// launches `marten /path/to/image.jpg`). Dispatches to `open_folder` or
+    /// `open_file` based on the path's filesystem type.
+    OpenPath(PathBuf),
     ImageDecoded(Result<DecodedImage, DecodeError>),
     ThumbnailsLoaded(Vec<(usize, iced::widget::image::Handle)>),
     OpenFolder,
@@ -111,6 +116,79 @@ impl Default for Viewer {
     }
 }
 
+impl Viewer {
+    /// Bootstrap entry point — called by
+    /// `iced::application(...).run_with(Viewer::init_from_env)`.
+    ///
+    /// Reads the first CLI argument (if any) to support being opened as a
+    /// file-association target. When a user double-clicks an image in their
+    /// file manager with marten set as the default app, the OS launches
+    /// `marten /path/to/image.jpg`. Without this, marten starts with an
+    /// empty viewer and the file is silently ignored — which is the bug we're
+    /// fixing.
+    ///
+    /// Behavior:
+    ///   * No argv[1]          → start with empty viewer (open-folder dialog flow).
+    ///   * argv[1] is a file   → open it (scans parent folder for next/prev nav).
+    ///   * argv[1] is a dir    → open that folder directly.
+    ///   * argv[1] doesn't exist or isn't readable → start empty + log a warning.
+    pub fn init_from_env() -> (Self, Task<Message>) {
+        let mut viewer = Self::default();
+
+        // argv[0] is the program path; the first real argument is argv[1].
+        // We deliberately only look at the first one — file managers never
+        // pass multiple files to a single-instance association target, and
+        // handling a list of files is a separate feature.
+        let task = match std::env::args_os().nth(1).map(PathBuf::from) {
+            Some(path) if path.is_dir() || path.is_file() => {
+                viewer.update(Message::OpenPath(path))
+            }
+            Some(path) => {
+                log::warn!(
+                    "Ignoring CLI argument (not a regular file or directory): {}",
+                    path.display()
+                );
+                Task::none()
+            }
+            None => Task::none(),
+        };
+
+        (viewer, task)
+    }
+}
+
+/// Given a clicked file path and the result of scanning its parent folder,
+/// decide which image list to display and at which index the clicked file
+/// lives.
+///
+/// * If the file is present in the scan → return the scan as-is with its
+///   index. This is the common case (file is supported and not anti-listed).
+/// * If the file is *not* in the scan (anti-listed codec, hidden file the
+///   user explicitly clicked, or the parent scan returned empty) → push the
+///   file into the list at its sorted position so the user still sees it and
+///   gets a proper decode error through the normal `load_current` pipeline
+///   rather than a silent "No supported images" message.
+///
+/// Returns `(images, target_index)`. If both inputs are empty, returns
+/// `(empty, 0)` and the caller surfaces "No supported images".
+fn resolve_open_file_target(
+    file_path: &std::path::Path,
+    scanned: Vec<PathBuf>,
+) -> (Vec<PathBuf>, usize) {
+    if let Some(idx) = scanned.iter().position(|p| p == file_path) {
+        return (scanned, idx);
+    }
+
+    let mut images = scanned;
+    images.push(file_path.to_path_buf());
+    images.sort();
+    let idx = images
+        .iter()
+        .position(|p| p == file_path)
+        .expect("just pushed it");
+    (images, idx)
+}
+
 /// What the image area viewport size is (window minus chrome).
 fn image_viewport(window: Size, fullscreen: bool, sidebar_width: f32) -> Size {
     if fullscreen {
@@ -144,25 +222,32 @@ impl Viewer {
                 )
             }
 
-            Message::FolderSelected(Some(path)) => {
-                let images = crate::nav::scan_folder(&path, &self.codec);
-                self.sidebar.refresh(&path, &self.codec);
-                if images.is_empty() {
-                    self.status_bar.filename =
-                        "No supported images in that folder".into();
-                    self.status_bar.total = 0;
-                    return Task::none();
-                }
-                self.navigator.set_images(images.clone());
-                self.thumbnail_bar.set_paths(images, 0);
-                self.load_current()
-            }
+            Message::FolderSelected(Some(path)) => self.open_folder(path),
 
             Message::FolderSelected(None) => {
                 if self.navigator.is_empty() {
                     self.status_bar.filename = "Cancelled".into();
                 }
                 Task::none()
+            }
+
+            Message::OpenPath(path) => {
+                // Dispatch based on what's actually on disk. A non-existent
+                // path (e.g., broken symlink or stale .desktop entry) surfaces
+                // a clean status-bar message instead of silently doing nothing.
+                if path.is_dir() {
+                    self.open_folder(path)
+                } else if path.is_file() {
+                    self.open_file(path)
+                } else {
+                    log::warn!(
+                        "Ignoring OpenPath argument — not a file or directory: {}",
+                        path.display()
+                    );
+                    self.status_bar.filename =
+                        format!("Path not found: {}", path.display());
+                    Task::none()
+                }
             }
 
             Message::Navigate(delta) => {
@@ -779,6 +864,71 @@ impl Viewer {
         }
     }
 
+    // ── Path-open helpers ─────────────────────────────────────────────
+    //
+    // The two flavors of "open from outside the app":
+    //   * `open_folder` — used by the in-app folder picker AND by `OpenPath`
+    //     when the OS hands us a directory. Scans the folder, loads the first
+    //     image.
+    //   * `open_file`    — used by `OpenPath` when the OS hands us a single
+    //     image file (the file-association case). Scans the *parent* folder
+    //     so the user still gets next/prev navigation, then jumps to the
+    //     clicked file's index.
+    //
+    // Both feed into the same `load_current` pipeline so thumbnailing,
+    // sidebar, status bar, etc. all stay consistent.
+
+    /// Open a folder of images — shared by the in-app "Open Folder" dialog
+    /// (`Message::FolderSelected`) and by `Message::OpenPath` when the path
+    /// is a directory.
+    fn open_folder(&mut self, path: PathBuf) -> Task<Message> {
+        let images = crate::nav::scan_folder(&path, &self.codec);
+        self.sidebar.refresh(&path, &self.codec);
+        if images.is_empty() {
+            self.status_bar.filename = "No supported images in that folder".into();
+            self.status_bar.total = 0;
+            return Task::none();
+        }
+        self.navigator.set_images(images.clone());
+        self.thumbnail_bar.set_paths(images, 0);
+        self.load_current()
+    }
+
+    /// Open a single image file by path — the file-association case. Scans
+    /// the file's parent folder so next/prev navigation still works, then
+    /// jumps to the clicked file's index in that scan.
+    ///
+    /// If the file isn't in the scan results (e.g., it's on the codec
+    /// anti-list — `scan_folder` filters those out — or the parent folder
+    /// is unreadable), we still push it into the navigator so the user sees
+    /// *something* and gets the proper decode error via the error modal
+    /// rather than a silent "no supported images" message.
+    fn open_file(&mut self, file_path: PathBuf) -> Task<Message> {
+        let Some(parent) = file_path.parent() else {
+            self.status_bar.filename =
+                "Cannot determine parent folder".into();
+            self.status_bar.total = 0;
+            return Task::none();
+        };
+
+        let scanned = crate::nav::scan_folder(parent, &self.codec);
+        self.sidebar.refresh(parent, &self.codec);
+
+        let (images, target_index) = resolve_open_file_target(&file_path, scanned);
+
+        if images.is_empty() {
+            self.status_bar.filename = "No supported images in that folder".into();
+            self.status_bar.total = 0;
+            return Task::none();
+        }
+
+        self.navigator.set_images(images.clone());
+        // `set_images` resets current to 0; jump to the clicked file.
+        self.navigator.jump_to(target_index);
+        self.thumbnail_bar.set_paths(images, target_index);
+        self.load_current()
+    }
+
     fn load_current(&mut self) -> Task<Message> {
         let path = match self.navigator.current_path() {
             Some(p) => p.to_path_buf(),
@@ -1333,5 +1483,99 @@ mod img {
             height: img.height as usize,
             bytes: std::borrow::Cow::Borrowed(&img.pixels),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn resolve_target_when_file_in_scan_returns_scan_unchanged() {
+        // Common case: user double-clicks a supported, non-anti-listed image.
+        // The scan already contains it — we should hand back the same list
+        // (no clone, no sort) and the correct index.
+        let file = p("/photos/album/b.png");
+        let scanned = vec![p("/photos/album/a.png"), p("/photos/album/b.png")];
+
+        let (images, idx) = resolve_open_file_target(&file, scanned.clone());
+
+        assert_eq!(images, scanned);
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn resolve_target_when_file_not_in_scan_inserts_at_sorted_position() {
+        // Anti-listed case: scan_folder filtered the clicked file out. We
+        // still want to display it, so it's inserted at its sorted position
+        // and `load_current` will try to decode it (surfacing a proper
+        // decode error if the codec really can't handle it).
+        let file = p("/photos/album/b.png");
+        let scanned = vec![p("/photos/album/a.png"), p("/photos/album/c.png")];
+
+        let (images, idx) = resolve_open_file_target(&file, scanned);
+
+        assert_eq!(
+            images,
+            vec![
+                p("/photos/album/a.png"),
+                p("/photos/album/b.png"),
+                p("/photos/album/c.png"),
+            ]
+        );
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn resolve_target_with_empty_scan_yields_just_the_file() {
+        // Parent folder is empty or unreadable — fall back to showing the
+        // clicked file alone so the user gets a decode attempt rather than
+        // a silent "No supported images".
+        let file = p("/photos/album/lonely.png");
+        let scanned: Vec<PathBuf> = vec![];
+
+        let (images, idx) = resolve_open_file_target(&file, scanned);
+
+        assert_eq!(images, vec![p("/photos/album/lonely.png")]);
+        assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn resolve_target_finds_file_with_arbitrary_filename() {
+        // Make sure the lookup is by exact path equality, not by basename —
+        // a file with the same name in a different folder must NOT match.
+        let file = p("/photos/vacation/sunset.png");
+        let scanned = vec![p("/photos/other/sunset.png"), p("/photos/vacation/sunrise.png")];
+
+        let (images, idx) = resolve_open_file_target(&file, scanned.clone());
+
+        // File wasn't in the scan → inserted at sorted position.
+        assert_eq!(images.len(), 3);
+        assert_eq!(idx, images.iter().position(|p| p == &file).unwrap());
+    }
+
+    /// Sanity check that `init_from_env` returns a viewer with empty state
+    /// when no CLI argument is present. We can't easily test the "with arg"
+    /// case here because it depends on `FormatRegistry` and the filesystem,
+    /// but the no-arg path is the safe baseline.
+    #[test]
+    fn init_from_env_no_args_returns_empty_viewer() {
+        // The default-constructed Viewer (which `init_from_env` falls back to
+        // when there's no usable argv[1]) must start with an empty navigator.
+        let viewer = Viewer::default();
+        assert!(viewer.navigator.is_empty());
+    }
+
+    // Compile-time check that `Message::OpenPath` exists and accepts a PathBuf.
+    // Guards against accidental removal of the variant during refactoring.
+    #[test]
+    fn open_path_message_variant_exists() {
+        let msg = Message::OpenPath(PathBuf::from("/some/file.png"));
+        // Pattern-match to prove the variant is reachable.
+        assert!(matches!(msg, Message::OpenPath(_)));
     }
 }

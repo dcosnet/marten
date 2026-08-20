@@ -23,5 +23,5 @@ fn main() -> iced::Result {
         .theme(|_| iced::Theme::Dark)
         .subscription(app::Viewer::subscription)
         .window_size(iced::Size::new(1200.0, 800.0))
-        .run()
+        .run_with(app::Viewer::init_from_env)
 }

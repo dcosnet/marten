@@ -63,6 +63,26 @@ impl Codec for ImageCrateCodec {
         let height = img.height();
         let pixels = img.into_raw();
 
+        // Apply EXIF orientation if present. Phone cameras (iOS, Android)
+        // typically save the raw sensor data in landscape orientation and
+        // write an EXIF orientation tag (most commonly 6 for "rotate 90° CW"
+        // on portrait shots) so the viewer can present the image upright.
+        // Without this step, every portrait phone photo appears sideways.
+        //
+        // We parse the orientation from the original `bytes` (not the
+        // decoded pixels) because the `image` crate's decoder does not
+        // preserve EXIF metadata in its output. `kamadak-exif` reads the
+        // EXIF segment directly from the file container.
+        //
+        // If parsing fails or there's no orientation tag, `None` is
+        // returned and we fall through to orientation = 1 (identity).
+        let (pixels, width, height) = match super::parse_exif_orientation(bytes) {
+            Some(orientation) if orientation != 1 => {
+                super::apply_exif_orientation(&pixels, width, height, orientation)
+            }
+            _ => (pixels, width, height),
+        };
+
         Ok(DecodedImage {
             width,
             height,
